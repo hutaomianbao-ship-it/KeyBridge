@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "keybridge"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "crossbeam-channel",
  "eframe",

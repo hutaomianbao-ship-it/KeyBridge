@@ -100,6 +100,8 @@ pub struct AppConfig {
     pub share_mouse: bool,
     /// 远程鼠标移动灵敏度倍率（0.5 ~ 2.0，默认 1.0）
     pub mouse_speed: f32,
+    /// 严格拦截单独触发的快捷键修饰键（如防微信右 Alt 语音弹窗与菜单栏闪烁，仍完整保留 Alt+Tab 等组合键）
+    pub strict_hotkey_mod_block: bool,
 }
 
 impl Default for AppConfig {
@@ -124,6 +126,7 @@ impl Default for AppConfig {
             start_with_windows: false,
             share_mouse: true,
             mouse_speed: 1.0,
+            strict_hotkey_mod_block: true,
         }
     }
 }

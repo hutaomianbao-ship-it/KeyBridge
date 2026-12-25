@@ -68,6 +68,7 @@ fn main() -> eframe::Result<()> {
     let initial_hotkey = config.hotkey.clone();
     let initial_share_mouse = config.share_mouse;
     let initial_mouse_speed = config.mouse_speed;
+    let initial_strict_mod = config.strict_hotkey_mod_block;
     let state = Arc::new(SharedState::new(config));
 
     // 3. 启动原生 Direct2D 右上角 2 秒状态浮窗线程
@@ -79,6 +80,7 @@ fn main() -> eframe::Result<()> {
         initial_hotkey,
         initial_share_mouse,
         initial_mouse_speed,
+        initial_strict_mod,
         hook_tx,
     ));
 

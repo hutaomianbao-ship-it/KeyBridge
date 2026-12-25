@@ -324,7 +324,7 @@ impl KeyBridgeApp {
                             .strong()
                             .color(pal.text_primary),
                     );
-                    badge_pill(ui, "v1.0.1 · x64 纯 Rust", pal.accent_blue, pal);
+                    badge_pill(ui, "v1.0.2 · x64 纯 Rust", pal.accent_blue, pal);
                 });
                 ui.label(
                     RichText::new("局域网单套键鼠控制双机 · 同一快捷键双向瞬切")
@@ -1009,6 +1009,25 @@ impl KeyBridgeApp {
             });
 
             ui.add_space(10.0);
+            let mut strict_mod = self.state.config.read().strict_hotkey_mod_block;
+            if ui
+                .checkbox(
+                    &mut strict_mod,
+                    "严格拦截单独触发的快捷键修饰键（彻底屏蔽微信右 Alt 闪现与菜单栏激活，仍保留 Alt+Tab 等组合键）",
+                )
+                .changed()
+            {
+                self.state.config.write().strict_hotkey_mod_block = strict_mod;
+                self.hook.set_strict_mod_block(strict_mod);
+                self.save_config_and_notify();
+                self.show_feedback(if strict_mod {
+                    "已开启严格修饰键防泄漏（微信右 Alt 不会再闪现）"
+                } else {
+                    "已切换为宽松模式（长按/点按右 Alt 将透传给当前受控电脑）"
+                });
+            }
+
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("快捷预设：").size(12.0).color(pal.text_muted));
                 let presets = [

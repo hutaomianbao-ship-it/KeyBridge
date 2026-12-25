@@ -409,6 +409,7 @@ fn start_role_tasks(
     let cfg = state.config.read().clone();
     hook.set_hotkey(cfg.hotkey.clone());
     hook.set_mouse_options(cfg.share_mouse, cfg.mouse_speed);
+    hook.set_strict_mod_block(cfg.strict_hotkey_mod_block);
 
     match cfg.role {
         AppRole::Master => {

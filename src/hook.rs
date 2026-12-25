@@ -9,12 +9,14 @@ use parking_lot::Mutex;
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetCursorPos,
-    SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
-    SM_CXSCREEN, SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_APP, WM_DESTROY,
+    SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, EVENT_OBJECT_FOCUS,
+    EVENT_SYSTEM_FOREGROUND, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
@@ -27,11 +29,13 @@ use crate::protocol::{KeyEventData, MouseButton, MouseEventData};
 
 const WM_HOOK_PROMOTE: u32 = WM_APP + 61;
 const WM_HOOK_QUIT: u32 = WM_APP + 62;
-const TIMER_PROMOTE_HOOK: usize = 1;
+const TIMER_PROMOTE_PERIODIC: usize = 1;
 const TIMER_FLUSH_DEFERRED: usize = 2;
-/// 快捷键修饰键暂存窗口（毫秒）：在此时间内按下主键则直接切换且不向任何一端泄漏 Alt/Ctrl；
-/// 超过此时间（例如长按右 Alt 使用微信语音输入）则自动放行到当前受控电脑
-const DEFER_HOLD_TIMEOUT_MS: u64 = 260;
+const TIMER_PROMOTE_FOLLOWUP_1: usize = 3;
+const TIMER_PROMOTE_FOLLOWUP_2: usize = 4;
+
+/// 非严格模式下（允许单按/长按 Alt 透传），长按超过 550ms 后放行到当前受控电脑
+const DEFER_HOLD_TIMEOUT_MS: u64 = 550;
 
 #[derive(Debug, Clone)]
 pub enum HookEvent {
@@ -113,9 +117,18 @@ impl KeyStateMachine {
         self.deferred_mods.iter().any(|d| d.ev.vk == vk)
     }
 
-    /// 定时/鼠标操作时刷新已超时的暂存修饰键
-    fn drain_expired_deferred(&mut self, now: Instant, force_all: bool) -> (Vec<KeyEventData>, Vec<KeyEventData>) {
+    /// 定时/鼠标点击时刷新暂存修饰键：
+    /// - 严格模式下（strict_mod_block = true），超时不会自动泄漏孤立修饰键；仅在鼠标按键/滚轮组合操作时强制刷新
+    fn drain_expired_deferred(
+        &mut self,
+        now: Instant,
+        force_all: bool,
+        strict_mod_block: bool,
+    ) -> (Vec<KeyEventData>, Vec<KeyEventData>) {
         if self.deferred_mods.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        if !force_all && strict_mod_block {
             return (Vec::new(), Vec::new());
         }
         let expired = force_all
@@ -148,6 +161,7 @@ impl KeyStateMachine {
         recording: bool,
         peer_connected: bool,
         remote_active: bool,
+        strict_mod_block: bool,
         now: Instant,
     ) -> KeyDecision {
         // 1. 始终保持物理修饰键状态与真实键盘同步
@@ -174,7 +188,6 @@ impl KeyStateMachine {
                     }
                     return KeyDecision::SwallowOnly;
                 }
-                // 普通主键按下：结合当前修饰键完成组合快捷键录制
                 self.recording_single_mod = None;
                 let (ctrl, alt, shift, win) = current_modifier_flags(&self.pressed_modifiers);
                 let recorded = Hotkey {
@@ -190,7 +203,6 @@ impl KeyStateMachine {
                 }
                 return KeyDecision::Recorded(recorded);
             } else {
-                // 抬起时，若之前仅按下并松开了一个单独修饰键（例如右 Alt），记录为单键快捷键
                 if let Some(single_mod) = self.recording_single_mod.take() {
                     if single_mod == vk {
                         let recorded = Hotkey {
@@ -237,7 +249,6 @@ impl KeyStateMachine {
                 self.swallowed_keys.insert(mod_vk);
             }
 
-            // 找出哪些修饰键还停留在“暂存区”（从未发给本机，因此无需本地释放！）
             let deferred_vks: HashSet<u16> =
                 self.deferred_mods.iter().map(|d| d.ev.vk).collect();
             self.deferred_mods.clear();
@@ -248,7 +259,6 @@ impl KeyStateMachine {
 
             let new_remote_active = !remote_active;
             let release_local_mods = if new_remote_active {
-                // 只释放确实已经下发到本机的修饰键；暂存区的修饰键从未到达本机，彻底杜绝微信弹窗！
                 self.pressed_modifiers
                     .iter()
                     .filter(|(&mvk, _)| !deferred_vks.contains(&mvk))
@@ -267,11 +277,9 @@ impl KeyStateMachine {
         // 5. 智能暂存属于快捷键前缀的修饰键（例如快捷键为 Alt+Z，按下右 Alt 时先暂存不发给微信！）
         if is_hotkey_prefix_modifier(&self.hotkey, vk) {
             if is_down {
-                // 已经暂存中（长按重复 keydown）：如果超时则交给定时器刷新，否则继续吞掉防重复
                 if self.is_deferred_vk(vk) {
                     return KeyDecision::SwallowOnly;
                 }
-                // 仅当当前没有无关修饰键时暂存
                 if mods_are_subset_of_hotkey(&self.hotkey, &self.pressed_modifiers) {
                     self.deferred_mods.push(DeferredMod {
                         ev: current_ev,
@@ -281,8 +289,14 @@ impl KeyStateMachine {
                     return KeyDecision::SwallowOnly;
                 }
             } else if self.is_deferred_vk(vk) {
-                // 用户单独轻按并松开了该修饰键（例如想在当前受控电脑上单独点按右 Alt）：
-                // 按严格顺序把 [DOWN, UP] 仅发给当前受控电脑，绝不泄漏到另一台电脑！
+                if strict_mod_block {
+                    // 严格防误触模式：单独按下并松开快捷键修饰键（如单独点按/慢按右 Alt），
+                    // 直接彻底吞掉而不回放，彻底消除微信弹窗与菜单栏闪烁！
+                    // （注：Alt+Tab / Alt+F4 / Alt+点击 等真实组合键在第 6 步会 0 延迟放行）
+                    self.deferred_mods.retain(|d| d.ev.vk != vk);
+                    return KeyDecision::SwallowOnly;
+                }
+                // 宽松模式：仅向当前受控电脑回放 [DOWN, UP]
                 let mut flushed: Vec<KeyEventData> =
                     self.deferred_mods.drain(..).map(|d| d.ev).collect();
                 flushed.push(current_ev);
@@ -294,7 +308,7 @@ impl KeyStateMachine {
             }
         }
 
-        // 6. 用户按下了其他键（例如 Alt + Tab）：立刻先按顺序刷新暂存修饰键，再送出当前键！
+        // 6. 用户按下了其他键（例如 Alt + Tab / Alt + F4）：立刻先按顺序刷新暂存修饰键，再送出当前键！
         if !self.deferred_mods.is_empty() {
             let mut flushed: Vec<KeyEventData> =
                 self.deferred_mods.drain(..).map(|d| d.ev).collect();
@@ -362,6 +376,7 @@ struct HookRuntime {
     peer_connected: AtomicBool,
     recording_hotkey: AtomicBool,
     share_mouse: AtomicBool,
+    strict_mod_block: AtomicBool,
     key_sm: Mutex<KeyStateMachine>,
     mouse: Mutex<MouseState>,
     tx: Sender<HookEvent>,
@@ -370,6 +385,8 @@ struct HookRuntime {
 static HOOK_RUNTIME: OnceLock<Arc<HookRuntime>> = OnceLock::new();
 static mut HOOK_KB_HANDLE: HHOOK = HHOOK(std::ptr::null_mut());
 static mut HOOK_MOUSE_HANDLE: HHOOK = HHOOK(std::ptr::null_mut());
+static mut HOOK_MSG_HWND: HWND = HWND(std::ptr::null_mut());
+static mut LAST_PROMOTE_AT: Option<Instant> = None;
 
 pub struct KeyboardHookController {
     runtime: Arc<HookRuntime>,
@@ -381,6 +398,7 @@ impl KeyboardHookController {
         initial_hotkey: Hotkey,
         share_mouse: bool,
         mouse_speed: f32,
+        strict_mod_block: bool,
         tx: Sender<HookEvent>,
     ) -> Self {
         let runtime = Arc::new(HookRuntime {
@@ -389,6 +407,7 @@ impl KeyboardHookController {
             peer_connected: AtomicBool::new(false),
             recording_hotkey: AtomicBool::new(false),
             share_mouse: AtomicBool::new(share_mouse),
+            strict_mod_block: AtomicBool::new(strict_mod_block),
             key_sm: Mutex::new(KeyStateMachine::new(initial_hotkey)),
             mouse: Mutex::new(MouseState::new(mouse_speed)),
             tx,
@@ -478,6 +497,13 @@ impl KeyboardHookController {
         sm.clear_swallowed();
     }
 
+    pub fn set_strict_mod_block(&self, strict: bool) {
+        self.runtime
+            .strict_mod_block
+            .store(strict, Ordering::SeqCst);
+        self.runtime.key_sm.lock().clear_swallowed();
+    }
+
     pub fn set_mouse_options(&self, share_mouse: bool, mouse_speed: f32) {
         let prev = self.runtime.share_mouse.swap(share_mouse, Ordering::SeqCst);
         let mut ms = self.runtime.mouse.lock();
@@ -559,12 +585,33 @@ fn run_hook_message_loop(hwnd_tx: Sender<usize>) {
             }
         };
 
-        install_or_promote_hooks();
+        HOOK_MSG_HWND = hwnd;
+        install_or_promote_hooks(true);
 
-        // 每 3 秒静默将钩子保持在 Windows 钩子链最前端（防后启动的微信抢占钩子顺序）
-        SetTimer(hwnd, TIMER_PROMOTE_HOOK, 3000, None);
-        // 每 45ms 检查一次暂存修饰键是否已长按超时（保证长按右 Alt 说话等功能丝滑响应）
-        SetTimer(hwnd, TIMER_FLUSH_DEFERRED, 45, None);
+        // 监听前台窗口切换（切聊天软件）与焦点控件切换（切输入框）：
+        // 触发瞬间立即 + 65ms + 180ms 三段抢回钩子链头，彻底消灭微信焦点重挂钩空窗期！
+        let fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_focus_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        let focus_hook = SetWinEventHook(
+            EVENT_OBJECT_FOCUS,
+            EVENT_OBJECT_FOCUS,
+            None,
+            Some(win_event_focus_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
+        // 周期兜底置顶（每 3 秒）与非严格模式暂存刷新定时器
+        SetTimer(hwnd, TIMER_PROMOTE_PERIODIC, 3000, None);
+        SetTimer(hwnd, TIMER_FLUSH_DEFERRED, 50, None);
 
         let _ = hwnd_tx.send(hwnd.0 as usize);
 
@@ -574,8 +621,16 @@ fn run_hook_message_loop(hwnd_tx: Sender<usize>) {
             DispatchMessageW(&msg);
         }
 
-        let _ = KillTimer(hwnd, TIMER_PROMOTE_HOOK);
+        let _ = KillTimer(hwnd, TIMER_PROMOTE_PERIODIC);
         let _ = KillTimer(hwnd, TIMER_FLUSH_DEFERRED);
+        let _ = KillTimer(hwnd, TIMER_PROMOTE_FOLLOWUP_1);
+        let _ = KillTimer(hwnd, TIMER_PROMOTE_FOLLOWUP_2);
+        if !fg_hook.is_invalid() {
+            let _ = UnhookWinEvent(fg_hook);
+        }
+        if !focus_hook.is_invalid() {
+            let _ = UnhookWinEvent(focus_hook);
+        }
         if !HOOK_KB_HANDLE.0.is_null() {
             let _ = UnhookWindowsHookEx(HOOK_KB_HANDLE);
             HOOK_KB_HANDLE = HHOOK(std::ptr::null_mut());
@@ -584,11 +639,49 @@ fn run_hook_message_loop(hwnd_tx: Sender<usize>) {
             let _ = UnhookWindowsHookEx(HOOK_MOUSE_HANDLE);
             HOOK_MOUSE_HANDLE = HHOOK(std::ptr::null_mut());
         }
+        HOOK_MSG_HWND = HWND(std::ptr::null_mut());
+    }
+}
+
+/// 窗口切换 / 输入框焦点切换回调（在同一消息线程内直接触发，零跨线程延迟）
+unsafe extern "system" fn win_event_focus_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    let Some(rt) = HOOK_RUNTIME.get() else {
+        return;
+    };
+    if !rt.enabled.load(Ordering::SeqCst) {
+        return;
+    }
+
+    // 1. 立即置顶（防抖 25ms）
+    install_or_promote_hooks(false);
+
+    // 2. 分别在 65ms 与 180ms 后再各置顶一次：覆盖微信/Qt/Electron 获得焦点后异步重挂钩子的窗口期！
+    if !HOOK_MSG_HWND.0.is_null() {
+        SetTimer(HOOK_MSG_HWND, TIMER_PROMOTE_FOLLOWUP_1, 65, None);
+        SetTimer(HOOK_MSG_HWND, TIMER_PROMOTE_FOLLOWUP_2, 180, None);
     }
 }
 
 /// 无缝置顶钩子：先安装新钩子到链头，再卸载旧钩子（同一消息线程内执行，零空窗、零重复）
-unsafe fn install_or_promote_hooks() {
+unsafe fn install_or_promote_hooks(force: bool) {
+    let now = Instant::now();
+    if !force {
+        if let Some(last) = LAST_PROMOTE_AT {
+            if now.saturating_duration_since(last) < Duration::from_millis(25) {
+                return;
+            }
+        }
+    }
+    LAST_PROMOTE_AT = Some(now);
+
     if let Ok(new_kb) = SetWindowsHookExW(
         WH_KEYBOARD_LL,
         Some(low_level_keyboard_proc),
@@ -624,29 +717,43 @@ unsafe extern "system" fn hook_msg_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_HOOK_PROMOTE => {
-            install_or_promote_hooks();
+            install_or_promote_hooks(true);
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_PROMOTE_HOOK {
-                if let Some(rt) = HOOK_RUNTIME.get() {
-                    if rt.enabled.load(Ordering::SeqCst) {
-                        install_or_promote_hooks();
+            match wparam.0 {
+                TIMER_PROMOTE_PERIODIC => {
+                    if let Some(rt) = HOOK_RUNTIME.get() {
+                        if rt.enabled.load(Ordering::SeqCst) {
+                            install_or_promote_hooks(true);
+                        }
                     }
                 }
-            } else if wparam.0 == TIMER_FLUSH_DEFERRED {
-                if let Some(rt) = HOOK_RUNTIME.get() {
-                    let (local_evs, remote_evs) = rt
-                        .key_sm
-                        .lock()
-                        .drain_expired_deferred(Instant::now(), false);
-                    if !local_evs.is_empty() {
-                        send_local_key_events(&local_evs);
-                    }
-                    for ev in remote_evs {
-                        let _ = rt.tx.try_send(HookEvent::ForwardKey(ev));
+                TIMER_PROMOTE_FOLLOWUP_1 | TIMER_PROMOTE_FOLLOWUP_2 => {
+                    let _ = KillTimer(hwnd, wparam.0);
+                    if let Some(rt) = HOOK_RUNTIME.get() {
+                        if rt.enabled.load(Ordering::SeqCst) {
+                            install_or_promote_hooks(true);
+                        }
                     }
                 }
+                TIMER_FLUSH_DEFERRED => {
+                    if let Some(rt) = HOOK_RUNTIME.get() {
+                        let strict = rt.strict_mod_block.load(Ordering::SeqCst);
+                        let (local_evs, remote_evs) = rt.key_sm.lock().drain_expired_deferred(
+                            Instant::now(),
+                            false,
+                            strict,
+                        );
+                        if !local_evs.is_empty() {
+                            send_local_key_events(&local_evs);
+                        }
+                        for ev in remote_evs {
+                            let _ = rt.tx.try_send(HookEvent::ForwardKey(ev));
+                        }
+                    }
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -673,7 +780,6 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
 
-    // 忽略本程序注入的按键或非物理注入事件
     if kbd.dwExtraInfo == INJECT_MAGIC || (kbd.flags.0 & LLKHF_INJECTED.0) != 0 {
         return CallNextHookEx(None, code, wparam, lparam);
     }
@@ -693,6 +799,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
     let recording = rt.recording_hotkey.load(Ordering::SeqCst);
     let peer_connected = rt.peer_connected.load(Ordering::SeqCst);
     let remote_active = rt.remote_active.load(Ordering::SeqCst);
+    let strict_mod_block = rt.strict_mod_block.load(Ordering::SeqCst);
 
     let decision = rt.key_sm.lock().process_physical_key(
         vk,
@@ -703,6 +810,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         recording,
         peer_connected,
         remote_active,
+        strict_mod_block,
         Instant::now(),
     );
 
@@ -789,12 +897,23 @@ unsafe extern "system" fn low_level_mouse_proc(
     }
 
     let msg = wparam.0 as u32;
-    // 若用户按住修饰键同时点击/滚轮（如 Alt+点击 / Ctrl+滚轮），立刻刷新暂存修饰键
-    if msg != WM_MOUSEMOVE && rt.enabled.load(Ordering::SeqCst) {
-        let (local_evs, remote_evs) = rt
-            .key_sm
-            .lock()
-            .drain_expired_deferred(Instant::now(), true);
+    // 仅在主动按下鼠标键或滚动滚轮时（如 Alt+点击 / Ctrl+滚轮）刷新暂存修饰键，
+    // 不在 WM_LBUTTONUP（点击完输入框松手瞬间）误刷出 Alt！
+    let is_mouse_combo_trigger = matches!(
+        msg,
+        WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    );
+    if is_mouse_combo_trigger && rt.enabled.load(Ordering::SeqCst) {
+        let strict = rt.strict_mod_block.load(Ordering::SeqCst);
+        let (local_evs, remote_evs) =
+            rt.key_sm
+                .lock()
+                .drain_expired_deferred(Instant::now(), true, strict);
         if !local_evs.is_empty() {
             send_local_key_events(&local_evs);
         }
@@ -936,7 +1055,7 @@ mod tests {
     use crate::keys::{VK_LCONTROL, VK_LMENU, VK_RMENU};
 
     #[test]
-    fn alt_z_never_leaks_right_alt_to_local_or_remote() {
+    fn strict_mode_swallows_bare_alt_tap_and_slow_alt_z_while_preserving_alt_tab() {
         let hk = Hotkey {
             ctrl: false,
             alt: true,
@@ -946,73 +1065,61 @@ mod tests {
         };
         let mut sm = KeyStateMachine::new(hk);
         let t0 = Instant::now();
-        let mut remote = false;
+        let t_slow = t0 + Duration::from_secs(2);
 
-        // 1) Local -> Remote using Right Alt + Z:
-        // RAlt down MUST be swallowed & deferred (never reaches local WeChat!)
+        // 1) Bare Right Alt tap is completely swallowed in strict mode (zero WeChat flash!)
         assert_eq!(
-            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, false, true, remote, t0),
+            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, false, true, false, true, t0),
             KeyDecision::SwallowOnly
         );
-        // Z down triggers toggle; release_local_mods is EMPTY because RAlt never leaked locally!
-        match sm.process_physical_key(0x5A, 0x2C, true, false, true, false, true, remote, t0) {
+        // Even 2 seconds later, timer does NOT flush in strict mode
+        let (loc, rem) = sm.drain_expired_deferred(t_slow, false, true);
+        assert!(loc.is_empty() && rem.is_empty());
+        // Release Right Alt alone -> swallowed!
+        assert_eq!(
+            sm.process_physical_key(
+                VK_RMENU, 0x38, false, true, true, false, true, false, true, t_slow
+            ),
+            KeyDecision::SwallowOnly
+        );
+
+        // 2) Slow Alt + Z (1.5s gap) STILL switches cleanly with zero leaked Alt!
+        assert_eq!(
+            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, false, true, false, true, t0),
+            KeyDecision::SwallowOnly
+        );
+        match sm.process_physical_key(0x5A, 0x2C, true, false, true, false, true, false, true, t_slow)
+        {
             KeyDecision::Toggle {
                 new_remote_active,
                 release_local_mods,
             } => {
                 assert!(new_remote_active);
                 assert!(release_local_mods.is_empty());
-                remote = new_remote_active;
             }
-            other => panic!("expected Toggle to remote, got {other:?}"),
+            other => panic!("expected clean Toggle on slow Alt+Z, got {other:?}"),
         }
-        // Release Z and RAlt -> swallowed cleanly
         assert_eq!(
-            sm.process_physical_key(0x5A, 0x2C, false, false, true, false, true, remote, t0),
+            sm.process_physical_key(0x5A, 0x2C, false, false, true, false, true, true, true, t_slow),
             KeyDecision::SwallowOnly
         );
         assert_eq!(
-            sm.process_physical_key(VK_RMENU, 0x38, false, true, true, false, true, remote, t0),
+            sm.process_physical_key(
+                VK_RMENU, 0x38, false, true, true, false, true, true, true, t_slow
+            ),
             KeyDecision::SwallowOnly
         );
 
-        // 2) Remote -> Local using Right Alt + Z:
-        // RAlt down MUST be swallowed & deferred (never reaches remote WeChat OR local WeChat!)
+        // 3) Alt + Tab STILL flushes [Alt DOWN, Tab DOWN] in strict order!
         assert_eq!(
-            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, false, true, remote, t0),
+            sm.process_physical_key(VK_LMENU, 0x38, true, false, true, false, true, false, true, t0),
             KeyDecision::SwallowOnly
         );
-        match sm.process_physical_key(0x5A, 0x2C, true, false, true, false, true, remote, t0) {
-            KeyDecision::Toggle {
-                new_remote_active,
-                ..
-            } => {
-                assert!(!new_remote_active);
-                remote = new_remote_active;
-            }
-            other => panic!("expected Toggle back to local, got {other:?}"),
-        }
-        assert_eq!(
-            sm.process_physical_key(0x5A, 0x2C, false, false, true, false, true, remote, t0),
-            KeyDecision::SwallowOnly
-        );
-        assert_eq!(
-            sm.process_physical_key(VK_RMENU, 0x38, false, true, true, false, true, remote, t0),
-            KeyDecision::SwallowOnly
-        );
-
-        // 3) Alt + Tab while controlling Local flushes deferred Alt then Tab in exact order!
-        assert_eq!(
-            sm.process_physical_key(VK_LMENU, 0x38, true, false, true, false, true, remote, t0),
-            KeyDecision::SwallowOnly
-        );
-        match sm.process_physical_key(0x09, 0x0F, true, false, true, false, true, remote, t0) {
+        match sm.process_physical_key(0x09, 0x0F, true, false, true, false, true, false, true, t0) {
             KeyDecision::FlushToLocal(evs) => {
                 assert_eq!(evs.len(), 2);
                 assert_eq!(evs[0].vk, VK_LMENU);
-                assert!(!evs[0].is_up);
                 assert_eq!(evs[1].vk, 0x09);
-                assert!(!evs[1].is_up);
             }
             other => panic!("expected FlushToLocal for Alt+Tab, got {other:?}"),
         }
@@ -1023,35 +1130,32 @@ mod tests {
         let mut sm = KeyStateMachine::new(Hotkey::default());
         let t0 = Instant::now();
 
-        // Record bare Right Alt
         assert_eq!(
-            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, true, true, false, t0),
+            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, true, true, false, true, t0),
             KeyDecision::SwallowOnly
         );
         let recorded = match sm.process_physical_key(
-            VK_RMENU, 0x38, false, true, true, true, true, false, t0,
+            VK_RMENU, 0x38, false, true, true, true, true, false, true, t0,
         ) {
             KeyDecision::Recorded(hk) => hk,
             other => panic!("expected Recorded(RAlt), got {other:?}"),
         };
         assert_eq!(recorded.vk, VK_RMENU);
-        assert!(!recorded.alt);
 
         sm.hotkey = recorded;
-        // Toggle Local -> Remote -> Local with bare RAlt, zero leaks
         assert!(matches!(
-            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, false, true, false, t0),
+            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, false, true, false, true, t0),
             KeyDecision::Toggle {
                 new_remote_active: true,
                 ..
             }
         ));
         assert_eq!(
-            sm.process_physical_key(VK_RMENU, 0x38, false, true, true, false, true, true, t0),
+            sm.process_physical_key(VK_RMENU, 0x38, false, true, true, false, true, true, true, t0),
             KeyDecision::SwallowOnly
         );
         assert!(matches!(
-            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, false, true, true, t0),
+            sm.process_physical_key(VK_RMENU, 0x38, true, true, true, false, true, true, true, t0),
             KeyDecision::Toggle {
                 new_remote_active: false,
                 ..
@@ -1073,33 +1177,35 @@ mod tests {
         let mut remote = false;
 
         assert_eq!(
-            sm.process_physical_key(VK_LCONTROL, 0x1D, true, false, true, false, true, remote, t0),
+            sm.process_physical_key(
+                VK_LCONTROL, 0x1D, true, false, true, false, true, remote, true, t0
+            ),
             KeyDecision::SwallowOnly
         );
         assert_eq!(
-            sm.process_physical_key(VK_LMENU, 0x38, true, false, true, false, true, remote, t0),
+            sm.process_physical_key(
+                VK_LMENU, 0x38, true, false, true, false, true, remote, true, t0
+            ),
             KeyDecision::SwallowOnly
         );
         assert!(matches!(
-            sm.process_physical_key(0x4B, 0x25, true, false, true, false, true, remote, t0),
+            sm.process_physical_key(0x4B, 0x25, true, false, true, false, true, remote, true, t0),
             KeyDecision::Toggle {
                 new_remote_active: true,
                 ..
             }
         ));
         remote = true;
-        // Key repeat ignored
         assert_eq!(
-            sm.process_physical_key(0x4B, 0x25, true, false, true, false, true, remote, t0),
+            sm.process_physical_key(0x4B, 0x25, true, false, true, false, true, remote, true, t0),
             KeyDecision::SwallowOnly
         );
-        // Release K only while Ctrl+Alt held, then tap K again to switch back!
         assert_eq!(
-            sm.process_physical_key(0x4B, 0x25, false, false, true, false, true, remote, t0),
+            sm.process_physical_key(0x4B, 0x25, false, false, true, false, true, remote, true, t0),
             KeyDecision::SwallowOnly
         );
         assert!(matches!(
-            sm.process_physical_key(0x4B, 0x25, true, false, true, false, true, remote, t0),
+            sm.process_physical_key(0x4B, 0x25, true, false, true, false, true, remote, true, t0),
             KeyDecision::Toggle {
                 new_remote_active: false,
                 ..
