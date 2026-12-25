@@ -1,0 +1,8 @@
+/target/
+/dist/
+/releases/
+/KeyBridge-*-win64/
+/*.zip
+*.pdb
+.DS_Store
+Thumbs.db
