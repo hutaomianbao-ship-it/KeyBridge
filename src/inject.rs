@@ -112,20 +112,6 @@ pub fn release_local_keys(keys: &[(u16, u16, bool)]) {
     }
 }
 
-/// 按严格顺序向本机注入一组按键事件（用于回放延迟下发的快捷键修饰键）
-pub fn send_local_key_events(events: &[KeyEventData]) {
-    if events.is_empty() {
-        return;
-    }
-    let inputs: Vec<INPUT> = events
-        .iter()
-        .map(|ev| build_key_input(ev.vk, ev.scan, ev.is_up, ev.is_extended))
-        .collect();
-    unsafe {
-        SendInput(&inputs, size_of::<INPUT>() as i32);
-    }
-}
-
 fn build_key_input(vk: u16, scan: u16, is_up: bool, is_extended: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if is_extended {

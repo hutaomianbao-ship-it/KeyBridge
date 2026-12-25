@@ -1,6 +1,6 @@
 [package]
 name = "keybridge"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 description = "LAN Keyboard & Mouse Sharing Utility - Control two Windows PCs with one keyboard & mouse"
 authors = ["KeyBridge"]
@@ -23,7 +23,6 @@ features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_HiDpi",

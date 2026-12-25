@@ -68,19 +68,17 @@ fn main() -> eframe::Result<()> {
     let initial_hotkey = config.hotkey.clone();
     let initial_share_mouse = config.share_mouse;
     let initial_mouse_speed = config.mouse_speed;
-    let initial_strict_mod = config.strict_hotkey_mod_block;
     let state = Arc::new(SharedState::new(config));
 
     // 3. 启动原生 Direct2D 右上角 2 秒状态浮窗线程
     let osd = OsdController::start();
 
-    // 4. 启动底层 Win32 全局键鼠钩子线程
+    // 4. 启动内核级快捷键 + 按需低级钩子引擎线程
     let (hook_tx, hook_rx) = crossbeam_channel::unbounded::<HookEvent>();
     let hook = Arc::new(KeyboardHookController::start(
         initial_hotkey,
         initial_share_mouse,
         initial_mouse_speed,
-        initial_strict_mod,
         hook_tx,
     ));
 

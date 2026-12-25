@@ -15,7 +15,7 @@ use crate::autostart::{
     set_window_dark_titlebar,
 };
 use crate::config::{AppRole, Hotkey, ThemeMode};
-use crate::hook::KeyboardHookController;
+use crate::hook::{HotkeyEngineStatus, KeyboardHookController};
 use crate::network::{ConnectionState, EngineCommand, SharedState};
 
 pub const MAIN_WINDOW_TITLE: &str = "KeyBridge · 局域网键鼠共享";
@@ -324,7 +324,7 @@ impl KeyBridgeApp {
                             .strong()
                             .color(pal.text_primary),
                     );
-                    badge_pill(ui, "v1.0.2 · x64 纯 Rust", pal.accent_blue, pal);
+                    badge_pill(ui, "v1.1.0 · x64 纯 Rust", pal.accent_blue, pal);
                 });
                 ui.label(
                     RichText::new("局域网单套键鼠控制双机 · 同一快捷键双向瞬切")
@@ -1009,34 +1009,50 @@ impl KeyBridgeApp {
             });
 
             ui.add_space(10.0);
-            let mut strict_mod = self.state.config.read().strict_hotkey_mod_block;
-            if ui
-                .checkbox(
-                    &mut strict_mod,
-                    "严格拦截单独触发的快捷键修饰键（彻底屏蔽微信右 Alt 闪现与菜单栏激活，仍保留 Alt+Tab 等组合键）",
-                )
-                .changed()
-            {
-                self.state.config.write().strict_hotkey_mod_block = strict_mod;
-                self.hook.set_strict_mod_block(strict_mod);
-                self.save_config_and_notify();
-                self.show_feedback(if strict_mod {
-                    "已开启严格修饰键防泄漏（微信右 Alt 不会再闪现）"
-                } else {
-                    "已切换为宽松模式（长按/点按右 Alt 将透传给当前受控电脑）"
+            let engine_status = self.hook.engine_status();
+            let (st_color, st_text) = match engine_status {
+                HotkeyEngineStatus::NativeKernel => (
+                    pal.accent_emerald,
+                    "内核级全局快捷键已生效 · 控制主电脑时零钩子运行 · 绝不阻拦其他软件快捷键",
+                ),
+                HotkeyEngineStatus::HookSingleModifier => (
+                    pal.accent_blue,
+                    "单修饰键只读监听已生效 · 绝不阻拦其他软件快捷键",
+                ),
+                HotkeyEngineStatus::HookFallbackConflict => (
+                    pal.accent_amber,
+                    "当前快捷键已被其他软件占用，已切换为只读钩子兜底（建议换一个快捷键以获得内核级稳定）",
+                ),
+                HotkeyEngineStatus::Disabled => (
+                    pal.text_muted,
+                    "当前为副电脑受控端，快捷键监听未启用",
+                ),
+            };
+            Frame::NONE
+                .fill(st_color.gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0_f32, st_color.gamma_multiply(0.4)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 4.0, st_color);
+                        ui.label(RichText::new(st_text).size(12.0).color(pal.text_primary));
+                    });
                 });
-            }
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("快捷预设：").size(12.0).color(pal.text_muted));
                 let presets = [
                     ("Ctrl + Alt + K", Hotkey { ctrl: true, alt: true, shift: false, win: false, vk: 0x4B }),
-                    ("Alt + Z", Hotkey { ctrl: false, alt: true, shift: false, win: false, vk: 0x5A }),
-                    ("右 Alt", Hotkey { ctrl: false, alt: false, shift: false, win: false, vk: 0xA5 }),
                     ("ScrollLock", Hotkey { ctrl: false, alt: false, shift: false, win: false, vk: 0x91 }),
                     ("Pause", Hotkey { ctrl: false, alt: false, shift: false, win: false, vk: 0x13 }),
                     ("F12", Hotkey { ctrl: false, alt: false, shift: false, win: false, vk: 0x7B }),
+                    ("Alt + Z", Hotkey { ctrl: false, alt: true, shift: false, win: false, vk: 0x5A }),
+                    ("右 Ctrl", Hotkey { ctrl: false, alt: false, shift: false, win: false, vk: 0xA3 }),
                 ];
                 for (name, preset) in presets {
                     if ui
@@ -1230,7 +1246,7 @@ impl KeyBridgeApp {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("置顶键鼠拦截钩子")
+                            RichText::new("重新注册全局快捷键")
                                 .size(12.0)
                                 .color(pal.text_secondary),
                         )
@@ -1240,14 +1256,14 @@ impl KeyBridgeApp {
                     )
                     .clicked()
                 {
-                    self.hook.promote_to_front();
-                    self.show_feedback("已将底层键鼠钩子重新置顶到系统最前端");
+                    self.hook.refresh_hotkey_registration();
+                    self.show_feedback("已重新向 Windows 内核注册全局快捷键");
                 }
             });
 
             ui.add_space(4.0);
             ui.label(
-                RichText::new("提示：已内置快捷键修饰键防泄漏与钩子自动置顶（拦截微信右 Alt 弹窗）。若目标应用以管理员权限运行，可点击上方“以管理员身份重启”。")
+                RichText::new("提示：主电脑模式下采用 Windows 内核级 RegisterHotKey（不挂低级钩子、不阻拦任何其他软件快捷键、穿透管理员窗口、重启与休眠唤醒后自动恢复），且副电脑 IP 变动时会自动局域网重连。")
                     .size(11.5)
                     .color(pal.text_muted),
             );

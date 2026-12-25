@@ -28,7 +28,7 @@ $TargetExe = Join-Path $InstallDir "KeyBridge.exe"
 $UninstallScript = Join-Path $InstallDir "uninstall.ps1"
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "   KeyBridge v1.0.2 (64-bit) 安装向导" -ForegroundColor Cyan
+Write-Host "   KeyBridge v1.1.0 (64-bit) 安装向导" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
 # 若正在运行则先关闭旧进程
@@ -68,7 +68,7 @@ $Shortcut2.Save()
 $RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KeyBridge"
 New-Item -Path $RegPath -Force | Out-Null
 Set-ItemProperty -Path $RegPath -Name "DisplayName" -Value "KeyBridge (64-bit)"
-Set-ItemProperty -Path $RegPath -Name "DisplayVersion" -Value "1.0.2"
+Set-ItemProperty -Path $RegPath -Name "DisplayVersion" -Value "1.1.0"
 Set-ItemProperty -Path $RegPath -Name "Publisher" -Value "KeyBridge"
 Set-ItemProperty -Path $RegPath -Name "DisplayIcon" -Value $TargetExe
 Set-ItemProperty -Path $RegPath -Name "InstallLocation" -Value $InstallDir

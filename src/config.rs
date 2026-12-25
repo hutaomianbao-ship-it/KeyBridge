@@ -84,6 +84,8 @@ pub struct AppConfig {
     pub role: AppRole,
     pub device_name: String,
     pub peer_ip: String,
+    /// 上次成功连接的副电脑名称（用于重启电脑后 IP 变动时自动发现并无缝重连）
+    pub last_peer_name: String,
     pub port: u16,
     pub pairing_key: String,
     pub hotkey: Hotkey,
@@ -100,8 +102,6 @@ pub struct AppConfig {
     pub share_mouse: bool,
     /// 远程鼠标移动灵敏度倍率（0.5 ~ 2.0，默认 1.0）
     pub mouse_speed: f32,
-    /// 严格拦截单独触发的快捷键修饰键（如防微信右 Alt 语音弹窗与菜单栏闪烁，仍完整保留 Alt+Tab 等组合键）
-    pub strict_hotkey_mod_block: bool,
 }
 
 impl Default for AppConfig {
@@ -116,6 +116,7 @@ impl Default for AppConfig {
             role: AppRole::Master,
             device_name: default_name,
             peer_ip: String::new(),
+            last_peer_name: String::new(),
             port: DEFAULT_TCP_PORT,
             pairing_key: String::new(),
             hotkey: Hotkey::default(),
@@ -126,7 +127,6 @@ impl Default for AppConfig {
             start_with_windows: false,
             share_mouse: true,
             mouse_speed: 1.0,
-            strict_hotkey_mod_block: true,
         }
     }
 }

@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::autostart::is_windows_dark_mode;
 use crate::config::{AppConfig, AppRole, ThemeMode, DISCOVERY_UDP_PORT};
-use crate::hook::{HookEvent, KeyboardHookController};
+use crate::hook::{HookEvent, HotkeyEngineStatus, KeyboardHookController};
 use crate::inject::InputInjector;
 use crate::keys::vk_to_name;
 use crate::osd::{OsdAccent, OsdController, OsdPayload};
@@ -172,6 +172,28 @@ pub fn start_engine(
                             }
                             *state_clone.just_recorded_hotkey.write() = Some(hk.clone());
                             state_clone.push_log(format!("快捷键已更新为 {}", hk.display_string()));
+                        }
+                        HookEvent::EngineStatusChanged(status) => {
+                            let hk_label = state_clone.config.read().hotkey.display_string();
+                            match status {
+                                HotkeyEngineStatus::NativeKernel => {
+                                    state_clone.push_log(format!(
+                                        "内核级全局快捷键 {hk_label} 已就绪（零低级钩子干扰 · 不拦截其他软件）"
+                                    ));
+                                }
+                                HotkeyEngineStatus::HookSingleModifier => {
+                                    state_clone.push_log(format!(
+                                        "单修饰键快捷键 {hk_label} 已启用只读零干扰监听"
+                                    ));
+                                }
+                                HotkeyEngineStatus::HookFallbackConflict => {
+                                    state_clone.push_log(format!(
+                                        "提示：快捷键 {hk_label} 已被其他软件注册，已自动启用钩子兜底（建议换键以获内核级稳定）"
+                                    ));
+                                }
+                                HotkeyEngineStatus::Disabled => {}
+                            }
+                            state_clone.ui_repaint_needed.store(true, Ordering::Relaxed);
                         }
                     }
                 }
@@ -409,7 +431,6 @@ fn start_role_tasks(
     let cfg = state.config.read().clone();
     hook.set_hotkey(cfg.hotkey.clone());
     hook.set_mouse_options(cfg.share_mouse, cfg.mouse_speed);
-    hook.set_strict_mod_block(cfg.strict_hotkey_mod_block);
 
     match cfg.role {
         AppRole::Master => {
@@ -421,7 +442,8 @@ fn start_role_tasks(
             *discovery_handle = Some(tokio::spawn(async move {
                 loop {
                     send_lan_discovery_probe(&st_disc).await;
-                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    maybe_auto_follow_peer_ip(&st_disc);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }));
 
@@ -611,7 +633,15 @@ async fn run_master_loop(
             }
         };
 
-        // 连接成功：默认控制主电脑
+        // 连接成功：默认控制主电脑，并记住副电脑设备名用于重启后 IP 变动自动追踪
+        {
+            let mut cfg_w = state.config.write();
+            if cfg_w.last_peer_name != peer_name || cfg_w.peer_ip != peer_ip {
+                cfg_w.last_peer_name = peer_name.clone();
+                cfg_w.peer_ip = peer_ip.clone();
+                let _ = cfg_w.save();
+            }
+        }
         state.remote_active.store(false, Ordering::SeqCst);
         hook.set_remote_active(false);
         hook.set_peer_connected(true);
@@ -866,6 +896,10 @@ async fn run_client_discovery_responder(state: Arc<SharedState>) {
 }
 
 async fn send_lan_discovery_probe(state: &Arc<SharedState>) {
+    // 每次探测前刷新本机 IPv4 列表，防止开机瞬间网卡未就绪导致一直缺少广播子网
+    let fresh_ips = collect_local_ipv4s();
+    *state.local_ips.write() = fresh_ips.clone();
+
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return;
     };
@@ -883,7 +917,7 @@ async fn send_lan_discovery_probe(state: &Arc<SharedState>) {
     let broadcast_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DISCOVERY_UDP_PORT);
     let _ = sock.send_to(&bytes, broadcast_addr).await;
 
-    let local_ips_snapshot = state.local_ips.read().clone();
+    let local_ips_snapshot = fresh_ips;
     for ip_str in &local_ips_snapshot {
         if let Ok(ipv4) = ip_str.parse::<Ipv4Addr>() {
             let oct = ipv4.octets();
@@ -938,6 +972,52 @@ async fn send_lan_discovery_probe(state: &Arc<SharedState>) {
 
     let mut peers = state.discovered_peers.write();
     peers.retain(|p| p.last_seen.elapsed() < Duration::from_secs(20));
+}
+
+/// 当主电脑因重启/重连 Wi-Fi 导致副电脑 IP 变化而连不上旧 IP 时，
+/// 自动通过局域网发现追踪同名副电脑（或局域网唯一可用副电脑）的新 IP 并无缝重连。
+fn maybe_auto_follow_peer_ip(state: &Arc<SharedState>) {
+    let is_connected = matches!(*state.conn_state.read(), ConnectionState::Connected { .. });
+    if is_connected {
+        return;
+    }
+    let cfg = state.config.read().clone();
+    if cfg.role != AppRole::Master || !cfg.auto_connect {
+        return;
+    }
+
+    let peers = state.discovered_peers.read().clone();
+    if peers.is_empty() {
+        return;
+    }
+
+    let matched = if !cfg.last_peer_name.is_empty() {
+        peers
+            .iter()
+            .find(|p| p.device_name.eq_ignore_ascii_case(&cfg.last_peer_name))
+            .cloned()
+    } else if peers.len() == 1 && (!peers[0].requires_key || !cfg.pairing_key.is_empty()) {
+        Some(peers[0].clone())
+    } else {
+        None
+    };
+
+    if let Some(peer) = matched {
+        if peer.ip != cfg.peer_ip || peer.port != cfg.port {
+            {
+                let mut cfg_w = state.config.write();
+                cfg_w.peer_ip = peer.ip.clone();
+                cfg_w.port = peer.port;
+                cfg_w.last_peer_name = peer.device_name.clone();
+                let _ = cfg_w.save();
+            }
+            state.push_log(format!(
+                "检测到副电脑「{}」新地址 {}:{}，已自动切换并重连",
+                peer.device_name, peer.ip, peer.port
+            ));
+            state.ui_repaint_needed.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn collect_local_ipv4s() -> Vec<String> {
