@@ -1,6 +1,6 @@
 [package]
 name = "keybridge"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "LAN Keyboard & Mouse Sharing Utility - Control two Windows PCs with one keyboard & mouse"
 authors = ["KeyBridge"]

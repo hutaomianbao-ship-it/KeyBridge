@@ -324,7 +324,7 @@ impl KeyBridgeApp {
                             .strong()
                             .color(pal.text_primary),
                     );
-                    badge_pill(ui, "v1.0.0 · x64 纯 Rust", pal.accent_blue, pal);
+                    badge_pill(ui, "v1.0.1 · x64 纯 Rust", pal.accent_blue, pal);
                 });
                 ui.label(
                     RichText::new("局域网单套键鼠控制双机 · 同一快捷键双向瞬切")
